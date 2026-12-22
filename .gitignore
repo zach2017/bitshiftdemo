@@ -1,0 +1,5 @@
+# Secrets and decoded messages must never be committed.
+keys/
+keys.h
+*.log
+*.log.*
