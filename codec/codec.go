@@ -22,7 +22,7 @@ import (
 
 const (
 	Magic     = 0xB5 // marks the start of a frame
-	MaxBody   = 145  // small enough for an Arduino Uno to hold in RAM
+	MaxBody   = 146  // small enough for an Arduino Uno to hold in RAM
 	MaxOffset = 64
 )
 

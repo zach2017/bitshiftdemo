@@ -145,7 +145,7 @@ func TestMismatchFailsFast(t *testing.T) {
 // An attacker who changes any real byte of a message frame is always caught.
 func TestTamperingIsDetected(t *testing.T) {
 	const stride = 4 // offset 3 + 1
-	for i := 0; i < 1+len("open")+tagSize; i++ {
+	for i := 0; i < paddedSize+tagSize; i++ {
 		a, b := pair(t)
 		done := serve(b, nil)
 		c := &tap{Conn: a, edit: func(n int, f []byte) {
@@ -200,6 +200,30 @@ func TestNoConfirmationIfNotStored(t *testing.T) {
 	}
 	if err := s.Send([]byte("hello")); err == nil {
 		t.Fatal("message was confirmed although it was not stored")
+	}
+}
+
+// Frames must be the same size whatever they carry.
+func TestLengthIsHidden(t *testing.T) {
+	a, b := pair(t)
+	serve(b, nil)
+	c := &tap{Conn: a}
+	s, err := Connect(c, testC, "dev", testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{"", "ON", "OFF", strings.Repeat("x", MaxChunk)} {
+		if err := s.Send([]byte(m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	for i, f := range c.frames[1:] { // after the hello
+		if len(f) != len(c.frames[1]) {
+			t.Fatalf("frame %d is %d bytes, others are %d", i+1, len(f), len(c.frames[1]))
+		}
 	}
 }
 

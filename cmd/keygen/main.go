@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"bitshift/config"
@@ -21,18 +22,30 @@ func main() {
 	offset := flag.Int("offset", 3, "random bytes before each real byte (used only when server.json is first created)")
 	replace := flag.Bool("replace", false, "give an existing device a new key")
 	remove := flag.Bool("remove", false, "revoke a device and delete its key files")
+	list := flag.Bool("list", false, "show the devices and the fingerprint of server.json")
 	flag.Usage = func() {
 		fmt.Fprintln(flag.CommandLine.Output(), "usage: keygen [options] device-name")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	serverPath := filepath.Join(*dir, "server.json")
+	if *list {
+		srv, err := config.LoadServer(serverPath)
+		check(err)
+		names := []string{}
+		for n := range srv.Devices {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		fmt.Printf("%d device(s): %s\nfingerprint: %s\n", len(names), strings.Join(names, ", "), srv.Fingerprint())
+		return
+	}
 	name := flag.Arg(0)
 	if flag.NArg() != 1 || !config.ValidName(name) {
 		log.Fatal(`give one device name: 1-32 letters, digits, "-" or "_" (not "server"), after any options`)
 	}
 
 	check(os.MkdirAll(*dir, 0o700))
-	serverPath := filepath.Join(*dir, "server.json")
 	srv, err := config.LoadServer(serverPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		srv = &config.Server{Layout: config.Layout{Offset: *offset, ShiftKey: random(16)}}
@@ -55,7 +68,7 @@ func main() {
 		check(config.SaveJSON(serverPath, srv))
 		os.Remove(jsonPath)
 		os.Remove(headerPath)
-		fmt.Printf("revoked %s: new connections are refused; restart the server to drop one that is already open\n", name)
+		fmt.Printf("revoked %s (a running server drops it within 5 seconds)\nfingerprint: %s\n", name, srv.Fingerprint())
 		return
 	}
 	if exists && !*replace {
@@ -67,8 +80,8 @@ func main() {
 	check(config.SaveJSON(jsonPath, dev))
 	check(config.Save(headerPath, []byte(header(dev))))
 	check(config.SaveJSON(serverPath, srv))
-	fmt.Printf("%s  for the server\n%s  for the Go client\n%s  for an Arduino (copy it into the sketch folder as keys.h)\n",
-		serverPath, jsonPath, headerPath)
+	fmt.Printf("%s  for the server\n%s  for the Go client\n%s  for an Arduino (copy it into the sketch folder as keys.h)\nfingerprint: %s\n",
+		serverPath, jsonPath, headerPath, srv.Fingerprint())
 }
 
 func random(n int) []byte {

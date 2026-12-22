@@ -24,7 +24,7 @@ const (
 	nonceSize = 16
 	tagSize   = 16
 	replyBody = nonceSize + tagSize // the server's first frame is always this long
-	maxBody   = 145
+	padded    = 130                 // every client frame after the login: type, length, text, zeros
 )
 
 type direction int
@@ -59,8 +59,7 @@ type observer struct {
 	stride         int  // offset + 1, worked out from the traffic
 	lenShift       int  // rotation of every length byte, worked out too
 	wrongKey       bool // the supplied key does not fit this device
-	texts          int
-	textBytes      int
+	clientFrames   int
 	aead           [2]cipher.AEAD
 	count          [2]uint64
 	nameInfo       string
@@ -159,7 +158,7 @@ func (o *observer) frames(d direction) {
 	for len(o.buf[d]) > o.stride {
 		b := o.buf[d]
 		n := int(bits.RotateLeft8(b[o.stride], -o.lenShift))
-		if b[0] != magic || n < 1+tagSize || n > maxBody {
+		if b[0] != magic || n != bodySize(d) {
 			o.broken = true
 			o.printf("  !! lost track of the frames; showing raw bytes only\n")
 			return
@@ -174,25 +173,24 @@ func (o *observer) frames(d direction) {
 }
 
 func (o *observer) describe(d direction, r []byte) {
-	textLen := len(r) - 1 - 1 - tagSize
 	seq := o.count[d]
 	o.count[d]++
-	switch {
-	case d == fromServer:
+	if d == fromServer {
 		o.printf("  -> confirmation\n")
-	case textLen == 0:
-		o.printf("  -> login proof, ping or empty message\n")
-	default:
-		o.texts++
-		o.textBytes += textLen
-		o.printf("  -> message piece, text is exactly %d bytes long\n", textLen)
+		return
 	}
-	if o.opt.shiftKey == nil || textLen == 0 {
+	o.clientFrames++
+	if seq == 0 {
+		o.printf("  -> login proof (always the client's second frame)\n")
+		return
+	}
+	o.printf("  -> a ping, or 0-128 bytes of text: cannot tell which, they are all this size\n")
+	if o.opt.shiftKey == nil {
 		return
 	}
 	body := o.unrotate(r)
 	if o.opt.key == nil {
-		o.printf("     filler and rotation removed, still encrypted: %x\n", body[1:1+textLen])
+		o.printf("     filler and rotation removed, still encrypted: %x\n", body[:padded])
 		return
 	}
 	nonce := make([]byte, 12)
@@ -203,7 +201,11 @@ func (o *observer) describe(d direction, r []byte) {
 		o.printf("     this key does not open it (another device's key?)\n")
 		return
 	}
-	o.printf("     DECRYPTED with the stolen key: %q\n", plain[1:])
+	if plain[0] == 2 {
+		o.printf("     DECRYPTED with the stolen key: a ping\n")
+		return
+	}
+	o.printf("     DECRYPTED with the stolen key: %q\n", plain[2:2+int(plain[1])])
 }
 
 func (o *observer) finish() {
@@ -219,15 +221,22 @@ func (o *observer) finish() {
 	} else {
 		line("offset: %d", o.stride-1)
 		line("device %s", o.nameInfo)
-		line("%d message piece(s), %d bytes of text in total", o.texts, o.textBytes)
+		line("%d frame(s) after the login, each a ping or up to 128 bytes of text", max(o.clientFrames-1, 0))
 		if o.opt.key != nil && !o.wrongKey {
 			line("MESSAGE TEXT: visible, because this device's key was stolen")
 		} else {
-			line("message text: NOT visible")
+			line("message text and its length: NOT visible")
 			line("device key: NOT visible (it is never sent)")
 		}
 	}
 	io.WriteString(o.out, b.String())
+}
+
+func bodySize(d direction) int {
+	if d == fromServer {
+		return 1 + tagSize
+	}
+	return padded + tagSize
 }
 
 // real drops the start byte and filler, leaving the length byte and body.

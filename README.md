@@ -11,7 +11,9 @@ There are two layers:
 
 The second layer exists because the first can be broken from captured traffic alone. Version 1 included a working attack.
 
-> Version 2 cannot talk to version 1. Update both sides together and make new keys. This design uses standard building blocks but has not been independently reviewed. For high-stakes use, choose TLS or get a review.
+**See [SECURITY.md](SECURITY.md)** for how hard it is to break, the full attack surface, monitoring, and what to do after a breach.
+
+> Version 3 (padding added) cannot talk to older versions. Update the server, clients and Arduinos together. Keys from version 2 still work. This design uses standard building blocks but has not been independently reviewed. For high-stakes use, choose TLS or get a review.
 
 ## Run it
 
@@ -38,15 +40,17 @@ Manage devices, with no server restart needed:
 go run ./cmd/keygen pump             # add a device
 go run ./cmd/keygen -replace pump    # new key (then update the device)
 go run ./cmd/keygen -remove pump     # revoke a lost device
+go run ./cmd/keygen -list            # show devices and the key file fingerprint
 ```
 
-A device that is already connected stays connected until it disconnects or the server restarts.
+A device that is removed or replaced is disconnected within 5 seconds.
 
 | Program | Option | Default | Meaning |
 |---|---|---|---|
 | server | `-addr` | `127.0.0.1:9000` | Use `:9000` to accept other machines |
 | server | `-keys` | `keys/server.json` | Key file |
 | server | `-log` | `server.log` | Log file |
+| server | `-security-log` | `security.log` | Logins, refusals and key changes, as JSON |
 | server | `-log-mb`, `-log-keep` | `10`, `5` | Start a new file at this size; keep this many old ones |
 | server | `-log-content` | `true` | `false` prints and logs only message lengths |
 | server | `-max-conns` | `100` | Most connections at once |
@@ -56,10 +60,13 @@ A device that is already connected stays connected until it disconnects or the s
 
 Tests: `go test ./...`
 
-## Gotchas from version 1, and what fixed them
+## Gotchas from earlier versions, and what fixed them
 
 | Problem | Fix | Status |
 |---|---|---|
+| Exact text length was visible (`ON` or `OFF`) | Every client frame after login is padded to one size | Fixed, tested |
+| A revoked device stayed connected | The server checks its key file every 5 seconds | Fixed, tested |
+| No record of break-in attempts | `security.log` | Fixed, tested |
 | Traffic could be read without the key | ChaCha20-Poly1305 encryption | Fixed, tested with the original attack |
 | Different keys were interchangeable (`c` and `x`) | Random 256-bit keys where every bit counts | Fixed, all 256 bits tested |
 | Messages could be changed | 128-bit authentication tag | Fixed, tested |
@@ -75,7 +82,7 @@ Tests: `go test ./...`
 | Key in shell history or source control | Key files, `.gitignore`, refusal to use a file others can read | Fixed (no permission check on Windows) |
 | One stolen device exposed all | A key per device; revoke with `-remove` | Limited, see below |
 | Arduino: poor random numbers | Security uses a saved boot counter, not `random()` | Fixed |
-| Arduino: small memory and serial buffer | Pieces of 128 bytes, decoded byte by byte | Fixed: 602 of 2,048 bytes of static RAM on an Uno |
+| Arduino: small memory and serial buffer | Pieces of 128 bytes, decoded byte by byte | Fixed: 603 of 2,048 bytes of static RAM on an Uno |
 | Arduino: 16-bit `int` surprises | Explicit sizes and casts | Fixed, compiles for the Uno |
 | Arduino: lost serial bytes | Detected; the session fails instead of giving bad data | Limited, see below |
 
@@ -84,7 +91,7 @@ Tests: `go test ./...`
 - **A key can be read out of a stolen device.** That exposes that device's messages, *including old recordings of them*, but no other device's. Revoke it with `-remove`. On an ESP32, turn on flash encryption and secure boot; on other boards, consider a secure chip such as the ATECC608.
 - **The server's key file opens everything.** Protect that computer and its backups.
 - **"NOT confirmed" means unknown, not lost.** If the connection drops at the wrong moment, the message may have been stored. Sending it again could store it twice. For commands, prefer "set relay ON" over "toggle relay", or include your own message number.
-- **Traffic patterns still show.** A watcher can see when messages are sent, the **exact** length of each text, and that this protocol is in use. The offset can be worked out from a single connection, and the device name can be mostly guessed. Run the proxy below to see this. If lengths matter (`ON` and `OFF` differ!), pad messages to the same length.
+- **Traffic patterns still show.** A watcher can see when messages are sent, how many frames are used (one per 128 bytes of text), and that this protocol is in use. The offset can be worked out from a single connection, and the device name can be mostly guessed. Run the proxy below to see this.
 - **Anyone who can reach the port can use up connections.** Use a firewall, and don't expose it to the internet unnecessarily.
 - **Lost bytes end the session.** On TCP this does not happen. Over plain Serial, reconnect and resend.
 
@@ -109,7 +116,8 @@ Use `-know` to choose what the attacker already has:
 | Who has it | anyone on the network | owner of any one of your devices | someone who stole *this* device's key |
 | Addresses, timing, sizes | Yes | Yes | Yes |
 | Offset | Yes, from sizes alone | Yes | Yes |
-| Exact length of each text | Yes | Yes | Yes |
+| Number of frames | Yes | Yes | Yes |
+| Length of a text (up to 128 bytes) | No | No | Yes |
 | Device name | Length, and a few options per letter | Yes | Yes |
 | **Message text** | **No** | **No** | **Yes** |
 | Device key | No | No | Already has it |
@@ -132,7 +140,7 @@ It works at the TCP level, so it shows the data inside the connection, not the I
 
 **Pros:** strong standard encryption; confirmed delivery; per-device keys that can be revoked; small enough for an Uno; keeps your bit-shift and offset idea.
 
-**Cons:** more code than version 1; the outer layer uses about 4 times the bandwidth at offset 3 and adds no real security; one confirmation per 128 bytes makes large messages slow on slow links; keys must be delivered by hand.
+**Cons:** more code than version 1; the outer layer uses about 4 times the bandwidth at offset 3 and adds no real security; with padding, even a 1-byte message sends 589 bytes at offset 3; one confirmation per 128 bytes makes large messages slow on slow links; keys must be delivered by hand.
 
 ## Arduino
 
@@ -158,16 +166,15 @@ Things to know:
 0xB5 | R R R D | R R R D | R R R D | ...
 ```
 
-`R` is random and `D` is real. The real bytes are a length (1) and a body (1-145). Real byte `i` is rotated left by `1 + shift_key[i % len] % 7` bits. The offset and shift key are the same for all devices, because the receiver must read the first frame before it knows who sent it.
+`R` is random and `D` is real. The real bytes are a length (1) and a body (1-146). Real byte `i` is rotated left by `1 + shift_key[i % len] % 7` bits. The offset and shift key are the same for all devices, because the receiver must read the first frame before it knows who sent it.
 
 **Connection.** `KDF(label)` means HMAC-SHA256 with the device key over `label + hello + server random`.
 
 | Step | From | Body |
 |---|---|---|
-| 1. hello | client | version (1), name length (1), name, client random (16) |
+| 1. hello | client | version (1 byte, value 2), name length (1), name, client random (16) |
 | 2. proof | server | server random (16), first 16 bytes of `KDF("srv")` |
 | 3. proof | client | an encrypted ping |
 | 4. | server | an encrypted confirmation |
 
-**Messages.** Each body is `type (1) + text (0-128)`, encrypted with ChaCha20-Poly1305. The client's key is `KDF("c2s")` and the server's is `KDF("s2c")`. The 12-byte nonce is a frame counter starting at 0, high byte first. Types: 0 = last piece, 1 = more follows, 2 = ping, 3 = confirmation. Every frame from the client gets one confirmation. Any error closes the connection.
-# bitshiftdemo
+**Messages.** Each client body is `type (1) + text length (1) + text (0-128) + zeros`, always 130 bytes before encryption. A confirmation is only the type byte. Both are encrypted with ChaCha20-Poly1305. The client's key is `KDF("c2s")` and the server's is `KDF("s2c")`. The 12-byte nonce is a frame counter starting at 0, high byte first. Types: 0 = last piece, 1 = more follows, 2 = ping, 3 = confirmation. Every frame from the client gets one confirmation. Any error closes the connection.

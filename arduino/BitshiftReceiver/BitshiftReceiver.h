@@ -55,12 +55,12 @@ public:
     return false;
   }
 
-  const uint8_t *text() const { return buf_ + 1; }
+  const uint8_t *text() const { return buf_ + 2; }
   uint8_t length() const { return textLen_; }
   bool more() const { return more_; }
 
 private:
-  enum { MAX_BODY = 145, NONCE = 16, TAG = 16 };
+  enum { MAX_TEXT = 128, PADDED = 2 + MAX_TEXT, NONCE = 16, TAG = 16, MAX_BODY = PADDED + TAG };
   enum { T_FINAL = 0, T_MORE = 1, T_PING = 2, T_ACK = 3 };
   enum State : uint8_t { WAIT_HELLO, WAIT_PROOF, READY, FAILED };
 
@@ -161,8 +161,9 @@ private:
     gotText_ = false;
     if (state_ == WAIT_HELLO) return handleHello(io);
 
-    if (len_ < 1 + TAG || recvN_ == 0xFFFFFFFFUL) return false;
-    uint8_t n = len_ - TAG;
+    if (len_ != PADDED + TAG || recvN_ == 0xFFFFFFFFUL) return false;
+    // Every frame is padded: type (1), text length (1), text, zeros.
+    uint8_t n = PADDED;
     {
       ChaChaPoly c;
       setup(c, recvKey_, recvN_++);
@@ -170,13 +171,14 @@ private:
       if (!c.checkTag(buf_ + n, TAG)) return false;  // wrong key, altered or replayed
     }
     uint8_t type = buf_[0];
-    if (state_ == WAIT_PROOF && (type != T_PING || n != 1)) return false;
+    if (buf_[1] > MAX_TEXT) return false;
+    if (state_ == WAIT_PROOF && (type != T_PING)) return false;
     if (type > T_PING) return false;
     state_ = READY;
     if (type != T_PING) {
       gotText_ = true;
       more_ = (type == T_MORE);
-      textLen_ = n - 1;
+      textLen_ = buf_[1];
     }
     sendAck(io);
     return true;
@@ -184,7 +186,7 @@ private:
 
   bool handleHello(Stream &io) {
     uint8_t nameLen = strlen(device_);
-    if (len_ != 2 + nameLen + NONCE || buf_[0] != 1 || buf_[1] != nameLen ||
+    if (len_ != 2 + nameLen + NONCE || buf_[0] != 2 || buf_[1] != nameLen ||
         memcmp(buf_ + 2, device_, nameLen) != 0) return false;
 
     // Must never repeat: boot count + session count. The time is a bonus.

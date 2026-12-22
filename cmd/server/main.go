@@ -1,5 +1,5 @@
 // Command server accepts known devices and writes their messages to the console
-// and a log file.
+// and a log file. Logins, refusals and key changes also go to a security log.
 package main
 
 import (
@@ -10,19 +10,20 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"bitshift/config"
 	"bitshift/logfile"
 	"bitshift/session"
 )
 
 type server struct {
-	keys    string
+	keys    *registry
+	sec     *slog.Logger
 	idle    time.Duration
 	content bool
 	out     *log.Logger
@@ -32,6 +33,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:9000", "address to listen on (use :9000 for all interfaces)")
 	keys := flag.String("keys", "keys/server.json", "server key file made by keygen")
 	logPath := flag.String("log", "server.log", "log file")
+	secPath := flag.String("security-log", "security.log", "security event log (one JSON object per line)")
 	logMB := flag.Int64("log-mb", 10, "start a new log file at this many megabytes")
 	logKeep := flag.Int("log-keep", 5, "how many old log files to keep")
 	content := flag.Bool("log-content", true, "print and log message text (false: only its length)")
@@ -42,10 +44,12 @@ func main() {
 	if *maxConns < 1 {
 		log.Fatal("-max-conns must be at least 1")
 	}
-	cfg, err := config.LoadServer(*keys)
-	if err == nil {
-		_, err = cfg.Codec()
+	secFile, err := logfile.Open(*secPath, *logMB<<20, *logKeep)
+	if err != nil {
+		log.Fatal(err)
 	}
+	sec := slog.New(slog.NewJSONHandler(secFile, nil))
+	reg, err := newRegistry(*keys, sec)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			log.Fatalf("%v (create keys with: go run ./cmd/keygen device1)", err)
@@ -57,7 +61,7 @@ func main() {
 		log.Fatal(err)
 	}
 	// The file comes first: if the console goes away, logging continues.
-	s := &server{*keys, *idle, *content, log.New(io.MultiWriter(f, os.Stdout), "", log.LstdFlags)}
+	s := &server{reg, sec, *idle, *content, log.New(io.MultiWriter(f, os.Stdout), "", log.LstdFlags)}
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -70,12 +74,15 @@ func main() {
 		ln.Close()
 	}()
 
-	s.out.Printf("listening on %s, %d device(s)", ln.Addr(), len(cfg.Devices))
+	s.out.Printf("listening on %s, %d device(s), keys fingerprint %s", ln.Addr(), len(reg.cfg.Devices), reg.cfg.Fingerprint())
+	sec.Info("server_started", "addr", ln.Addr().String(), "devices", len(reg.cfg.Devices), "fingerprint", reg.cfg.Fingerprint())
+	go reg.watch()
 	slots := make(chan struct{}, *maxConns)
 	for {
 		conn, err := ln.Accept()
 		if ctx.Err() != nil {
 			s.out.Print("shutting down")
+			sec.Info("server_stopped")
 			return
 		}
 		if err != nil {
@@ -91,6 +98,7 @@ func main() {
 			}()
 		default:
 			s.out.Printf("[%s] refused: %d connections already open", conn.RemoteAddr(), *maxConns)
+			sec.Warn("too_many_connections", "addr", conn.RemoteAddr().String())
 			conn.Close()
 		}
 	}
@@ -99,7 +107,7 @@ func main() {
 func (s *server) handle(conn net.Conn) {
 	addr := conn.RemoteAddr()
 	// Read the keys each time, so adding or revoking a device needs no restart.
-	cfg, err := config.LoadServer(s.keys)
+	cfg, err := s.keys.load()
 	if err != nil {
 		s.out.Printf("[%s] refused: %v", addr, err)
 		return
@@ -115,8 +123,20 @@ func (s *server) handle(conn net.Conn) {
 	})
 	if err != nil {
 		s.out.Printf("[%s] refused: %v", addr, err)
+		reason := "bad_protocol" // port scan, wrong program, or mismatched layout
+		if errors.Is(err, session.ErrUnknownDevice) {
+			reason = "unknown_device"
+		} else if errors.Is(err, session.ErrNoProof) {
+			reason = "wrong_key"
+		}
+		s.sec.Warn("login_failed", "reason", reason, "addr", addr.String(), "error", err.Error())
 		return
 	}
+	if !s.keys.connected(sess.Device, cfg.Devices[sess.Device], conn) {
+		s.out.Printf("[%s] refused: key was just revoked", addr)
+		return
+	}
+	defer s.keys.disconnected(sess.Device, conn)
 	who := fmt.Sprintf("[%s %s]", sess.Device, addr)
 	s.out.Printf("%s authenticated", who)
 
@@ -127,11 +147,18 @@ func (s *server) handle(conn net.Conn) {
 		if !s.content {
 			text = fmt.Sprintf("%s message, %d bytes", who, len(msg))
 		}
-		return s.out.Output(2, text) // on error the message is not confirmed
+		err := s.out.Output(2, text)
+		if err != nil {
+			s.sec.Error("message_not_stored", "device", sess.Device, "error", err.Error())
+		}
+		return err // on error the message is not confirmed
 	})
 	if errors.Is(err, io.EOF) {
 		s.out.Printf("%s disconnected", who)
 	} else {
 		s.out.Printf("%s dropped: %v", who, err)
+		if errors.Is(err, session.ErrAuth) {
+			s.sec.Error("tampering", "device", sess.Device, "addr", addr.String())
+		}
 	}
 }

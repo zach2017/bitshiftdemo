@@ -60,7 +60,7 @@ func TestWhatEachAttackerSees(t *testing.T) {
 		opt       options
 		want, not []string
 	}{
-		"nothing":   {options{full: true}, []string{"offset = 5", "exactly 18 bytes", "name is 4 characters", "NOT visible"}, []string{secret, `"pump"`}},
+		"nothing":   {options{full: true}, []string{"offset = 5", "cannot tell which", "name is 4 characters", "NOT visible"}, []string{secret, `"pump"`}},
 		"layout":    {options{shiftKey: shiftKey}, []string{`"pump"`, "still encrypted", "NOT visible"}, []string{secret}},
 		"key":       {options{shiftKey: shiftKey, key: key}, []string{secret, "MESSAGE TEXT: visible"}, []string{"NOT visible"}},
 		"wrong key": {options{shiftKey: shiftKey, key: wrong}, []string{"does not open it", "NOT visible"}, []string{secret}},

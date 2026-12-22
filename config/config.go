@@ -2,6 +2,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -41,6 +42,15 @@ type Device struct {
 type Server struct {
 	Layout
 	Devices map[string]Hex `json:"devices"`
+}
+
+// Fingerprint identifies the exact contents of the file without revealing them.
+// Write it down after each change you make; if it differs later, someone else
+// changed the keys.
+func (s *Server) Fingerprint() string {
+	b, _ := json.Marshal(s) // map keys are sorted, so this is repeatable
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:8])
 }
 
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
